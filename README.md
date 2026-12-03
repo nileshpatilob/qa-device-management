@@ -1,1 +1,2 @@
-# qa-device-management
+# devicemgmt
+here we can devicemgmt report
