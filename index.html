@@ -590,7 +590,6 @@
   var searchQuery='';
   var viewMode='grid';
   var hasLoadedOnce=false;
-  var custodianMigrationDone=false;
 
   var gridWrap=document.getElementById('gridWrap');
   var syncStatus=document.getElementById('syncStatus');
@@ -682,27 +681,18 @@
   }
   applyTheme(theme); syncPaletteUI();
 
-  // ---------- Local backup restore ----------
-  (function(){
-    try{
-      var raw=localStorage.getItem('devices_local_backup');
-      if(raw){ var backup=JSON.parse(raw); if(Array.isArray(backup)&&backup.length){
-        devices=backup;
-        devices.forEach(function(d){ var seed=SEED_DEVICES.find(function(s){ return norm(s.name)===norm(d.name); }); if(seed&&seed.custodian) d.custodian=seed.custodian; });
-        render(); setSync('error','Showing last saved copy (offline)'); } }
-    }catch(e){}
-  })();
-
   function uid(){ return 'd_'+Date.now().toString(36)+Math.random().toString(36).slice(2,7); }
   function setSync(state,msg){ syncStatus.className='sync '+state; syncText.textContent=msg; errorBanner.classList.toggle('show',state==='error'); }
   function esc(s){ var d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML; }
   function norm(s){ return String(s||'').trim().toLowerCase(); }
 
   // ---------- Device seed list with Custodians (fixed in code) ----------
+  // This list is the single source of truth. Any device added here is pushed
+  // into Firestore automatically on the next page load (see syncSeedToFirestore).
   var SEED_DEVICES=[
     {name:'Samsung M36',                 platform:'Android', os:'OS-16',   custodian:'Nilesh Patil'},
     {name:'Lava LXX',                    platform:'Android', os:'OS-15',   custodian:'Nilesh Patil'},
-    {name:'Lava LXX (401)',                    platform:'Android', os:'OS-15',   custodian:'Common QA'},
+    {name:'Lava LXX (401)',              platform:'Android', os:'OS-15',   custodian:'Common QA'},
     {name:'Nokia 5.3',                   platform:'Android', os:'OS-12',   custodian:'Nilesh Patil'},
     {name:'Lava LMX',                    platform:'Android', os:'OS-11',   custodian:'Pankaj Gupta'},
     {name:'Samsung A10',                 platform:'Android', os:'OS-11',   custodian:'Priyansh Liya'},
@@ -722,13 +712,33 @@
     {name:'iPad Silver',                 platform:'iOS',     os:'OS-26',   custodian:'Common Developer'},
   ];
 
-  // Apply custodian from seed to any device that's missing it (local-only patch; async Firestore migration runs separately)
+  function seedIndex(d){
+    var i=SEED_DEVICES.findIndex(function(s){ return norm(s.name)===norm(d.name); });
+    return i===-1?999:i;
+  }
+
+  function newDeviceFromSeed(sd){
+    return {id:uid(),name:sd.name,platform:sd.platform,os:sd.os,tag:'',custodian:sd.custodian||'',
+      status:'free',usedBy:'',lastUsedBy:'',usedSince:null,lastDurationMs:0,lastReleasedAt:null,
+      handoffRequestedBy:'',updatedAt:Date.now()};
+  }
+
+  // ---------- Local backup restore ----------
+  (function(){
+    try{
+      var raw=localStorage.getItem('devices_local_backup');
+      if(raw){ var backup=JSON.parse(raw); if(Array.isArray(backup)&&backup.length){
+        devices=backup;
+        devices.forEach(function(d){ var seed=SEED_DEVICES.find(function(s){ return norm(s.name)===norm(d.name); }); if(seed&&seed.custodian) d.custodian=seed.custodian; });
+        render(); setSync('error','Showing last saved copy (offline)'); } }
+    }catch(e){}
+  })();
+
+  // Apply custodian from seed to any device that's missing it (display-only patch)
   function applyMissingCustodians(list){
     list.forEach(function(d){
-      if(!d.custodian){
-        var seed=SEED_DEVICES.find(function(s){ return norm(s.name)===norm(d.name); });
-        if(seed&&seed.custodian) d.custodian=seed.custodian;
-      }
+      var seed=SEED_DEVICES.find(function(s){ return norm(s.name)===norm(d.name); });
+      if(seed&&seed.custodian&&d.custodian!==seed.custodian) d.custodian=seed.custodian;
     });
   }
 
@@ -737,9 +747,7 @@
     var added=false;
     SEED_DEVICES.forEach(function(sd){
       if(existingNames.indexOf(sd.name.trim().toLowerCase())===-1){
-        devices.push({id:uid(),name:sd.name,platform:sd.platform,os:sd.os,tag:'',custodian:sd.custodian||'',
-          status:'free',usedBy:'',lastUsedBy:'',usedSince:null,lastDurationMs:0,lastReleasedAt:null,
-          handoffRequestedBy:'',updatedAt:Date.now()});
+        devices.push(newDeviceFromSeed(sd));
         existingNames.push(sd.name.trim().toLowerCase());
         added=true;
       }
@@ -747,22 +755,32 @@
     return added;
   }
 
-  // One-time migration: adds custodian field to existing devices in Firestore
-  async function migrateCustodiansIfNeeded(){
+  // ---------- Push full seed list into Firestore ----------
+  // Adds any device from SEED_DEVICES that is missing in Firestore, and syncs
+  // platform / os / custodian for existing ones. Never touches status, usedBy,
+  // handoff or history fields, and never deletes devices.
+  var seedSyncDone=false;
+  async function syncSeedToFirestore(){
+    var added=[];
     try{
       await runTransaction(db,async function(tx){
         var snap=await tx.get(deviceDocRef);
-        if(!snap.exists()||!snap.data().devices) return;
-        var devs=snap.data().devices.slice();
-        var anyChanged=false;
-        devs.forEach(function(d){
-          if(d.custodian) return;
-          var seed=SEED_DEVICES.find(function(s){ return norm(s.name)===norm(d.name); });
-          if(seed&&seed.custodian){ d.custodian=seed.custodian; anyChanged=true; }
+        if(!snap.exists()) return;
+        var devs=((snap.data()&&snap.data().devices)||[]).map(function(d){ return Object.assign({},d); });
+        var changed=false; added=[];
+        SEED_DEVICES.forEach(function(sd){
+          var ex=devs.find(function(d){ return norm(d.name)===norm(sd.name); });
+          if(!ex){
+            devs.push(newDeviceFromSeed(sd));
+            added.push(sd.name); changed=true;
+          }else if(ex.platform!==sd.platform||ex.os!==sd.os||(ex.custodian||'')!==(sd.custodian||'')){
+            ex.platform=sd.platform; ex.os=sd.os; ex.custodian=sd.custodian||''; changed=true;
+          }
         });
-        if(anyChanged) tx.set(deviceDocRef,{devices:devs});
+        if(changed) tx.set(deviceDocRef,{devices:devs});
       });
-    }catch(e){ console.error('Custodian migration error',e); }
+      if(added.length) showToast('Devices added',added.join(', ')+' pushed to Firebase.','ok');
+    }catch(e){ console.error('Seed sync failed',e); }
   }
 
   async function seedIfMissing(){
@@ -810,19 +828,6 @@
   }
 
   // ---------- Save helpers ----------
-  var saveChain=Promise.resolve();
-  async function saveWithRetry(maxAttempts){
-    var snapshot=devices.slice(); setSync('saving','Saving');
-    for(var attempt=1;attempt<=maxAttempts;attempt++){
-      try{ await setDoc(deviceDocRef,{devices:snapshot}); setSync('ok','Synced'); return; }
-      catch(e){
-        console.error('save error',e);
-        if(attempt<maxAttempts) await new Promise(function(r){ setTimeout(r,500*attempt); });
-        else{ showToast('Change not saved','You appear to be offline. Reload when back online.','warn'); setSync('error','Sync failed'); }
-      }
-    }
-  }
-
   async function commitDeviceChange(id,mutateFn){
     var localDev=devices.find(function(x){ return x.id===id; });
     if(localDev){ mutateFn(localDev); render(); }
@@ -879,7 +884,7 @@
     dev.handoffRequestedBy=''; dev.updatedAt=Date.now();
   }
 
-  // ---------- Usage history logging (NEW) ----------
+  // ---------- Usage history logging ----------
   async function logUsageEvent(devSnap){
     if(!devSnap||!devSnap.usedBy||!devSnap.usedSince) return;
     var now=Date.now();
@@ -967,13 +972,9 @@
   }
 
   // ── Indian Standard Time helpers (UTC+5:30) ─────────────────────────────
-  // All timestamps in this app are stored as Unix-ms (UTC).  These helpers
-  // convert display and boundary values to IST regardless of the PC's own
-  // timezone setting.
   var IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // 19 800 000 ms
 
   // Returns the Unix-ms of the most recent IST midnight (00:00:00 IST).
-  // Algorithm: shift the epoch into IST, floor to day boundary, shift back.
   function istMidnight(nowMs){
     var shifted = new Date((nowMs || Date.now()) + IST_OFFSET_MS);
     return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - IST_OFFSET_MS;
@@ -997,13 +998,10 @@
     return m+(m===1?' min':' mins');
   }
   function formatTime(ts){
-    // Manually shift the UTC timestamp into IST (UTC+5:30) then read the
-    // hours/minutes via getUTC* so the result is ALWAYS IST regardless of
-    // the PC's local timezone and without depending on the Intl timezone DB.
     var d=new Date(ts+IST_OFFSET_MS);
     var h=d.getUTCHours(); var m=d.getUTCMinutes();
     var ampm=h>=12?'pm':'am';
-    h=h%12||12; // 12-hour clock; midnight/noon map to 12
+    h=h%12||12;
     return h+':'+(m<10?'0':'')+m+' '+ampm;
   }
 
@@ -1019,7 +1017,6 @@
     t.setAttribute('data-hkey', dev.id);
     t.style.cursor='default';
 
-    // Header row: icon + title + close/snooze button
     var header=document.createElement('div');
     header.style.cssText='display:flex;align-items:center;gap:8px;margin-bottom:4px;width:100%';
 
@@ -1031,7 +1028,6 @@
     titleEl.style.cssText='flex:1;font-size:13.5px;font-weight:600;color:var(--text)';
     titleEl.textContent='Handoff Request — '+dev.name;
 
-    // "×" button snoozes for SNOOZE_MS and removes from DOM
     var closeBtn=document.createElement('button');
     closeBtn.textContent='×';
     closeBtn.title='Snooze — remind me later';
@@ -1063,7 +1059,6 @@
       if(t.parentNode) t.parentNode.removeChild(t);
     }
 
-    // Snooze: remove from DOM and set closed timestamp so it won't re-appear for SNOOZE_MS
     closeBtn.addEventListener('click',function(e){
       e.stopPropagation();
       handoffToastClosed[dev.id]=Date.now();
@@ -1092,21 +1087,16 @@
     body.appendChild(btnRow);
 
     // ── Cross-tab alert prompt ───────────────────────────────────────────────
-    // Shown only when the browser has not granted notification permission yet.
-    // Once the user clicks "Enable", OS pop-ups fire for every future request
-    // regardless of which tab or page is currently active.
     if(notifySupported()&&Notification.permission!=='granted'){
       var notifyRow=document.createElement('div');
       notifyRow.style.cssText='margin-top:8px;padding-top:8px;border-top:1px solid var(--line-soft)';
 
       if(Notification.permission==='denied'){
-        // Can't re-request; show a short instruction
         var deniedNote=document.createElement('p');
         deniedNote.style.cssText='margin:0;font-size:11px;color:var(--text-faint);line-height:1.5';
         deniedNote.textContent='⚠ Notifications are blocked. Allow them in your browser site settings to receive alerts on other tabs.';
         notifyRow.appendChild(deniedNote);
       } else {
-        // permission === 'default' — one click grants it
         var enableBtn=document.createElement('button');
         enableBtn.innerHTML='🔔 &nbsp;Enable alerts for other tabs';
         enableBtn.style.cssText='width:100%;text-align:left;background:transparent;border:1px dashed var(--accent);color:var(--accent);border-radius:7px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit';
@@ -1117,7 +1107,6 @@
               notifyPref=true; syncNotifyUI(); registerPush();
               notifyRow.remove();
               showToast('Alerts enabled','You\'ll now get OS pop-ups for handoff requests on any tab.','ok');
-              // Fire the current pending notification immediately now that we have permission
               try{
                 var _pn=new Notification('📲 Handoff Request — '+dev.name,{
                   body:requester+' is requesting this device. Accept or Reject in the dashboard.',
@@ -1136,18 +1125,15 @@
     }
     // ────────────────────────────────────────────────────────────────────────
 
-    // Lay out as: [header row spanning full width] then [body below]
     t.style.flexDirection='column';
     t.appendChild(header);
     t.appendChild(body);
     toastHost.appendChild(t);
-    // No auto-dismiss — the toast stays until the user acts (Accept/Reject),
-    // snoozes it (×), or Firestore resolves the request.
   }
 
   // ---------- Toast notifications ----------
   var toastHost=document.getElementById('toastHost');
-  syncToastTheme(); // toastHost now exists — apply the already-resolved theme variables
+  syncToastTheme();
   var TOAST_ICONS={info:'arrows-exchange',ok:'circle-check',warn:'alert-triangle'};
   function showToast(title,body,kind){
     kind=kind||'info';
@@ -1203,8 +1189,6 @@
     var me=norm(currentUser);
     devices.forEach(function(d){
       if(d.status==='use'&&norm(d.usedBy)===me&&d.handoffRequestedBy&&norm(d.handoffRequestedBy)!==me){
-        // Re-show action toast if it was auto-dismissed but request is still pending
-        // showHandoffActionToast itself guards against stacking via data-hkey DOM check
         showHandoffActionToast(d,d.handoffRequestedBy);
       }
     });
@@ -1213,18 +1197,14 @@
   window.addEventListener('focus',function(){ if(tabIsActive()){ clearUnread(); announcePending(); } });
 
   // ── SPA tab visibility: call announcePending when #dmd transitions from hidden → visible ──
-  // Handles cases where the parent application hides/shows #dmd via CSS (display:none / class toggle)
-  // without triggering browser-level visibilitychange or focus events.
   (function(){
     var dmdEl=document.getElementById('dmd');
     if(!dmdEl||typeof MutationObserver==='undefined') return;
-    var prevVis=true; // assume visible on first load
+    var prevVis=true;
 
     function isDmdVisible(){
       var el=dmdEl;
       while(el&&el!==document.documentElement){
-        // Check inline style and the 'hidden' attribute; class-based display:none
-        // is caught by observing the ancestor for class mutations.
         if(el.hidden) return false;
         if(el.style&&el.style.display==='none') return false;
         el=el.parentElement;
@@ -1235,7 +1215,6 @@
     function onAncestorMutation(){
       var vis=isDmdVisible();
       if(!prevVis&&vis){
-        // #dmd just became visible — re-announce any pending requests
         prevVis=true;
         announcePending();
       } else if(prevVis&&!vis){
@@ -1244,7 +1223,6 @@
     }
 
     var mo=new MutationObserver(onAncestorMutation);
-    // Observe #dmd and every ancestor up to <body> for style/class/hidden changes
     var scan=dmdEl;
     while(scan&&scan!==document.body.parentElement){
       mo.observe(scan,{attributes:true,attributeFilter:['style','class','hidden']});
@@ -1277,7 +1255,6 @@
   function fireDesktopNotification(title,body,tag){
     if(!desktopNotifyActive()) return false;
     try{
-      // Use 'handoff-req-' prefix for requireInteraction; single tag deduplicates stacked notifications
       var n=new Notification(title,{body:body,tag:tag,icon:baseFaviconHref,requireInteraction:/^handoff-req-/.test(tag||''),renotify:true});
       n.onclick=function(){ try{ window.focus(); }catch(e){} n.close(); };
       return true;
@@ -1291,11 +1268,7 @@
 
   // ---------- Handoff event detection ----------
   var prevState=null;
-  // Maps deviceId → requesterNorm that was last notified.
-  // Single source of truth — no Set anywhere else.
   var handoffNotifyState={};
-  // Maps deviceId → timestamp when user manually snoozed the toast.
-  // Prevents the toast from re-appearing for SNOOZE_MS after user closes it.
   var handoffToastClosed={};
   var SNOOZE_MS=5*60*1000; // 5 minutes
   function detectHandoffEvents(list){
@@ -1311,24 +1284,18 @@
         var currentReq=norm(d.handoffRequestedBy||'');
         var lastNotified=handoffNotifyState[d.id]||null;
 
-        // ── Clear dedup when request is resolved ──
         if(!currentReq&&lastNotified){
           delete handoffNotifyState[d.id];
-          delete handoffToastClosed[d.id]; // reset snooze so next request shows fresh
-          // Auto-remove any lingering action toast from the DOM
+          delete handoffToastClosed[d.id];
           var resolvedToast=toastHost.querySelector('[data-hkey="'+d.id+'"]');
           if(resolvedToast&&resolvedToast.parentNode) resolvedToast.parentNode.removeChild(resolvedToast);
         }
 
-        // ── HOLDER: someone requested this device from me ──
         if(holderIsMe&&currentReq&&currentReq!==me){
           if(lastNotified!==currentReq){
-            // New/different requester — mark notified and push unread badge
             handoffNotifyState[d.id]=currentReq;
             if(!tabIsActive()) pushUnread({title:'Handoff request',body:d.handoffRequestedBy+' wants '+d.name,kind:'info'});
 
-            // ── OS notification (bypasses notifyPref — handoff requests must reach the
-            //    user even when they are on a completely different browser tab) ──────────
             if(notifySupported()){
               var _title='📲 Handoff Request — '+d.name;
               var _body=d.handoffRequestedBy+' wants this device. Accept or Reject in the dashboard.';
@@ -1342,23 +1309,15 @@
               if(Notification.permission==='granted'){
                 _fireOsNotif();
               } else if(Notification.permission==='default'){
-                // Permission not yet decided — request it now and fire immediately on grant
                 Promise.resolve(Notification.requestPermission()).then(function(p){
                   if(p==='granted'){ notifyPref=true; syncNotifyUI(); _fireOsNotif(); }
                 }).catch(function(){});
               }
-              // 'denied' → fall through silently; in-app toast is the only channel
             }
           }
-          // Always attempt to show the in-app toast on every snapshot.
-          // showHandoffActionToast uses a DOM guard (data-hkey) + snooze guard so it
-          // never stacks duplicates and respects the user closing it temporarily.
-          // This is what makes the toast re-appear when the user returns to this tab
-          // after Firestore fires a new snapshot — fixing Bug 2.
           showHandoffActionToast(d,d.handoffRequestedBy);
         }
 
-        // ── REQUESTER: my request was accepted ──
         if(!first&&p&&norm(p.req)===me&&norm(d.usedBy)===me){
           notifyUser(
             '✅ Handoff Accepted',
@@ -1367,7 +1326,6 @@
           );
         }
 
-        // ── REQUESTER: my request was rejected ──
         if(!first&&p&&norm(p.req)===me&&!d.handoffRequestedBy&&norm(d.usedBy)!==me&&norm(p.usedBy)===norm(d.usedBy)){
           notifyUser(
             '❌ Handoff Request Rejected',
@@ -1400,7 +1358,6 @@
         lines+='<span class="usage-line empty-note" style="font-size:11.5px">'+icon('history')+'<span class="ul-text">No previous usage</span></span>';
       }
     }
-    // Custodian line — always shown when set (Feedback #1)
     if(d.custodian)
       lines+='<span class="custodian-line">'+icon('shield')+'Assigned: <b>'+esc(d.custodian)+'</b></span>';
     return lines;
@@ -1472,7 +1429,6 @@
     var otherBtn=document.querySelector('.platform-row .chip[data-platform="Other"]');
     if(!otherBtn) return;
     otherBtn.style.display=hasOther?'':'none';
-    // If user was on Other tab and it's now empty, reset to All
     if(!hasOther&&platformFilter==='Other'){
       platformFilter='all';
       document.querySelectorAll('.platform-row .chip').forEach(function(c){
@@ -1490,7 +1446,12 @@
     var list=filteredList();
     if(list.length===0){ gridWrap.innerHTML='<div class="empty"><h3>No matches</h3><p>Try a different search or filter.</p></div>'; return; }
     var order={Android:0,iOS:1};
-    var ordered=list.slice().sort(function(a,b){ var oa=order.hasOwnProperty(a.platform)?order[a.platform]:2; var ob=order.hasOwnProperty(b.platform)?order[b.platform]:2; return oa-ob; });
+    // Sort by platform first, then by position in SEED_DEVICES
+    var ordered=list.slice().sort(function(a,b){
+      var oa=order.hasOwnProperty(a.platform)?order[a.platform]:2;
+      var ob=order.hasOwnProperty(b.platform)?order[b.platform]:2;
+      return (oa-ob)||(seedIndex(a)-seedIndex(b));
+    });
     if(viewMode==='table'){
       gridWrap.innerHTML='<table class="compact"><thead><tr><th>Status</th><th>Tag</th><th>Device &amp; Assigned</th><th>Platform · OS</th><th>Usage</th><th></th></tr></thead><tbody>'+ordered.map(tableRowHtml).join('')+'</tbody></table>';
     }else{
@@ -1514,7 +1475,6 @@
       else openNameModal('claim',id);
 
     }else if(kind==='release'){
-      // Capture snapshot BEFORE mutation so we can log the correct session data
       var devSnap=Object.assign({},dev);
       var hadReq=!!dev.handoffRequestedBy;
       commitDeviceChange(id,mutateMarkFree).then(function(){
@@ -1587,13 +1547,12 @@
       if(conflict){ nameModalError.textContent=conflict; nameModalError.style.display='block'; nameModalInput.focus(); return; }
     }
     nameModalError.style.display='none';
-    var isFirstEver=!currentUser; // true when user had no name before
+    var isFirstEver=!currentUser;
     var oldName=currentUser;
     setIdentity(name,oldName); registerPush(); render();
     if(pendingMode==='claim'&&pendingId) commitDeviceChange(pendingId,function(d){ mutateMarkUse(d,name); });
     else if(pendingMode==='handoff'&&pendingId){ var reqId=pendingId; commitDeviceChange(reqId,function(d){ mutateRequestHandoff(d,name); }).then(function(){ pingNotify(reqId,'request'); }); }
     pendingMode=null; closeNameModal();
-    // Show onboarding guide for brand new users only
     if(isFirstEver) setTimeout(showOnboarding, 300);
   });
   nameModalInput.addEventListener('keydown',function(e){ if(e.key==='Enter') nameModalConfirm.click(); if(e.key==='Escape') closeNameModal(); });
@@ -1645,7 +1604,6 @@
   document.getElementById('settingsOpen').addEventListener('click',function(){ syncNotifyUI(); settingsModal.classList.add('open'); });
   function closeSettingsModal(){
     settingsModal.classList.remove('open');
-    // Reset to settings tab when closing
     switchSettingsTab('settings');
   }
   document.getElementById('settingsClose').addEventListener('click',closeSettingsModal);
@@ -1657,11 +1615,11 @@
   document.getElementById('notifySwitch').addEventListener('change',function(e){ setDesktopNotifications(e.target.checked); });
   document.getElementById('notifyBtn').addEventListener('click',function(){ setDesktopNotifications(!desktopNotifyActive()); });
 
-  // ---------- Analytics (NEW) ----------
+  // ---------- Analytics ----------
   var analyticsPeriod='week';
   var analyticsView='device';
   var analyticsSelected='all';
-  var analyticsLogs=null; // null=not loaded, []=empty, [...]=data
+  var analyticsLogs=null;
 
   function getAnalyticsPeriodStart(period){
     if(period==='day'){ return istMidnight(Date.now()); }
@@ -1671,8 +1629,6 @@
 
   async function fetchAnalyticsLogs(){
     var startTs=getAnalyticsPeriodStart(analyticsPeriod);
-    // Try indexed range query first; fall back to full fetch + client filter
-    // (handles missing Firestore index or restrictive security rules on the collection)
     try{
       var q=fsQuery(logColRef,where('releasedAt','>=',startTs));
       var snap=await getDocs(q);
@@ -1692,7 +1648,6 @@
   function aggregateByDevice(logs){
     var map={};
     logs.forEach(function(l){
-      // Use deviceName as the stable key so aggregation and detail filter always match
       var key=norm(l.deviceName||l.deviceId||'Unknown');
       var label=l.deviceName||l.deviceId||'Unknown';
       if(!map[key]) map[key]={key:key,label:label,platform:l.platform||'',uses:0,totalMs:0,users:{}};
@@ -1716,21 +1671,16 @@
   function renderOverviewTable(container,rows,isDevice){
     if(!rows.length){ container.innerHTML='<div class="a-empty"><p>No usage data found.</p></div>'; return; }
     var maxMs=rows[0].totalMs||1;
-    // By Device: Name | Platform | Unique Users | Sessions | Total Time
-    // By User:   Name | Unique Devices Used | Sessions | Total Time
     var head=isDevice
       ?'<tr><th>Device</th><th>Platform</th><th class="a-th-r">Unique Users</th><th class="a-th-r">Sessions</th><th class="a-th-r">Total Time</th><th></th></tr>'
       :'<tr><th>User</th><th class="a-th-r">Devices Used</th><th class="a-th-r">Sessions</th><th class="a-th-r">Total Time</th><th></th></tr>';
     var body=rows.map(function(r){
       var pct=maxMs>0?Math.max(4,Math.round((r.totalMs/maxMs)*100)):4;
       var secondVal=isDevice?Object.keys(r.users).length:Object.keys(r.devices).length;
-      // List names inline for quick reference
       var nameList=isDevice
         ?Object.values(r.users).join(', ')
         :Object.values(r.devices).join(', ');
-      var secondCell=isDevice
-        ?'<td class="a-num">'+secondVal+'<span class="a-sub" style="text-align:right;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block" title="'+esc(nameList)+'">'+esc(nameList)+'</span></td>'
-        :'<td class="a-num">'+secondVal+'<span class="a-sub" style="text-align:right;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block" title="'+esc(nameList)+'">'+esc(nameList)+'</span></td>';
+      var secondCell='<td class="a-num">'+secondVal+'<span class="a-sub" style="text-align:right;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block" title="'+esc(nameList)+'">'+esc(nameList)+'</span></td>';
       if(isDevice){
         return'<tr>'+
           '<td class="a-label">'+esc(r.label)+'</td>'+
@@ -1753,33 +1703,6 @@
     container.innerHTML='<table class="a-table"><thead>'+head+'</thead><tbody>'+body+'</tbody></table>';
   }
 
-  function renderDetailTable(container,isDevice){
-    if(!analyticsLogs||!analyticsLogs.length){ container.innerHTML='<div class="a-empty"><p>No sessions found.</p></div>'; return; }
-    var filtered=isDevice
-      ?analyticsLogs.filter(function(l){ return norm(l.deviceName||l.deviceId||'')===analyticsSelected; })
-      :analyticsLogs.filter(function(l){ return norm(l.usedBy||'')===analyticsSelected; });
-    if(!filtered.length){ container.innerHTML='<div class="a-empty"><p>No sessions in this period for the selected '+(isDevice?'device':'user')+'.</p></div>'; return; }
-    var map={};
-    filtered.forEach(function(l){
-      var key=isDevice?norm(l.usedBy||'Unknown'):(l.deviceId||l.deviceName||'Unknown');
-      var label=isDevice?(l.usedBy||'Unknown'):(l.deviceName||'Unknown');
-      if(!map[key]) map[key]={label:label,uses:0,totalMs:0};
-      map[key].uses++; map[key].totalMs+=(l.durationMs||0);
-    });
-    var rows=Object.values(map).sort(function(a,b){ return b.totalMs-a.totalMs; });
-    var maxMs=rows.length?rows[0].totalMs:1;
-    var colLabel=isDevice?'User':'Device';
-    var head='<tr><th>'+esc(colLabel)+'</th><th class="a-th-r">Sessions</th><th class="a-th-r">Avg Time</th><th class="a-th-r">Total Time</th><th></th></tr>';
-    var body=rows.map(function(r){
-      var pct=maxMs>0?Math.max(4,Math.round((r.totalMs/maxMs)*100)):4;
-      var avgMs=r.uses>0?Math.round(r.totalMs/r.uses):0;
-      return'<tr><td class="a-label">'+esc(r.label)+'</td><td class="a-num">'+r.uses+'</td>'+
-        '<td class="a-num">'+formatDuration(avgMs)+'</td><td class="a-num">'+formatDuration(r.totalMs)+'</td>'+
-        '<td class="t-bar-cell"><div class="t-bar" style="width:'+pct+'%"></div></td></tr>';
-    }).join('');
-    container.innerHTML='<table class="a-table"><thead>'+head+'</thead><tbody>'+body+'</tbody></table>';
-  }
-
   function renderAnalytics(){
     var aContent=document.getElementById('aContent');
     var aStats=document.getElementById('aStats');
@@ -1798,7 +1721,6 @@
 
     var isDevice=analyticsView==='device';
 
-    // Filter logs to the selected device or user if one is chosen
     var filteredLogs=analyticsLogs;
     if(analyticsSelected&&analyticsSelected!=='all'){
       filteredLogs=isDevice
@@ -1814,7 +1736,6 @@
 
     var aggregated=isDevice?aggregateByDevice(filteredLogs):aggregateByUser(filteredLogs);
 
-    // Summary stats
     var totalUses=filteredLogs.length;
     var totalMs=filteredLogs.reduce(function(s,l){ return s+(l.durationMs||0); },0);
     var topLabel=aggregated.length?aggregated[0].label:'—';
@@ -1831,7 +1752,6 @@
     var aStats=document.getElementById('aStats');
     if(aContent) aContent.innerHTML='<div class="a-loading">Loading analytics…</div>';
     if(aStats) aStats.style.display='none';
-    // Read selected name from dropdown
     var sel=document.getElementById('aNameSelector');
     analyticsSelected=sel?sel.value:'all';
     analyticsLogs=await fetchAnalyticsLogs();
@@ -1854,12 +1774,10 @@
     var isDevice=analyticsView==='device';
     var opts='<option value="all">All '+(isDevice?'Devices':'Users')+'</option>';
     if(isDevice){
-      // Populate from live devices list — no fetch needed
       devices.slice().sort(function(a,b){ return a.name.localeCompare(b.name); }).forEach(function(d){
         opts+='<option value="'+esc(norm(d.name))+'">'+esc(d.name)+'</option>';
       });
     }else{
-      // Populate unique user names from device fields
       getUniqueUsers().forEach(function(u){
         opts+='<option value="'+esc(norm(u))+'">'+esc(u)+'</option>';
       });
@@ -1867,10 +1785,8 @@
     sel.innerHTML=opts;
   }
 
-  // Generate button
   document.getElementById('generateAnalyticsBtn').addEventListener('click',function(){ loadAndRenderAnalytics(); });
 
-  // Analytics event listeners
   document.querySelectorAll('.achip').forEach(function(btn){
     btn.addEventListener('click',function(){
       document.querySelectorAll('.achip').forEach(function(b){ b.classList.remove('active'); });
@@ -1884,8 +1800,8 @@
       document.querySelectorAll('.aview').forEach(function(b){ b.classList.remove('active'); });
       btn.classList.add('active');
       analyticsView=btn.getAttribute('data-aview');
-      populateNameSelector(); // refresh dropdown for new view
-      analyticsLogs=null; // reset — require Generate again for new view
+      populateNameSelector();
+      analyticsLogs=null;
       document.getElementById('aContent').innerHTML='';
       var as=document.getElementById('aStats'); if(as) as.style.display='none';
     });
@@ -1897,21 +1813,10 @@
       var incoming=(snap.data()&&snap.data().devices)?snap.data().devices:[];
       detectHandoffEvents(incoming);
       devices=incoming;
-      // Always enforce custodian from SEED_DEVICES — SEED is the single source of truth
-      var custodianPatched=false;
-      devices.forEach(function(d){
-        var seed=SEED_DEVICES.find(function(s){ return norm(s.name)===norm(d.name); });
-        if(seed&&seed.custodian&&d.custodian!==seed.custodian){
-          d.custodian=seed.custodian; custodianPatched=true;
-        }
-      });
-      // Write corrected custodians back to Firestore once per session
-      if(!custodianMigrationDone&&custodianPatched){
-        custodianMigrationDone=true;
-        setDoc(deviceDocRef,{devices:devices.slice()}).catch(function(e){ console.error('Custodian write-back failed',e); });
-      } else {
-        custodianMigrationDone=true;
-      }
+      // Display-only custodian patch (Firestore itself is fixed by syncSeedToFirestore)
+      applyMissingCustodians(devices);
+      // Push full SEED_DEVICES list into Firestore once per page load
+      if(!seedSyncDone){ seedSyncDone=true; syncSeedToFirestore(); }
       var autoFreed=applyAutoFree();
       render(); setSync('ok','Synced'); hasLoadedOnce=true;
       try{ localStorage.removeItem('devices_local_backup'); }catch(e){}
@@ -1930,7 +1835,6 @@
   // ---------- Periodic refresh ----------
   setInterval(function(){ var changed=applyAutoFree(); render(); if(changed) autoFreeSaveTransaction(); },30000);
   (function scheduleMidnight(){
-    // Fire exactly at the next IST midnight (00:00:00 IST), not the PC's local midnight.
     var nextISTMidnight = istMidnight(Date.now()) + 24 * 60 * 60 * 1000;
     setTimeout(function(){ var changed=applyAutoFree(); render(); if(changed) autoFreeSaveTransaction(); scheduleMidnight(); }, Math.max(1000, nextISTMidnight - Date.now()));
   })();
@@ -1954,10 +1858,6 @@
   if(!currentUser) openNameModal('identity-required',null);
   else claimSession(currentUser).catch(function(){});
 
-  // Auto-request OS notification permission 1.5 s after the page settles.
-  // Handoff requests must reach the user on any tab, so this permission is
-  // essential — not optional.  We request it once; if the user dismisses or
-  // blocks it, the in-toast "Enable alerts" button is the fallback.
   setTimeout(function(){
     if(!notifySupported()||Notification.permission!=='default') return;
     Promise.resolve(Notification.requestPermission()).then(function(p){
